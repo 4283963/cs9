@@ -1,8 +1,7 @@
-import os
 import shutil
+import hashlib
 import aiofiles
-from typing import Optional
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pathlib import Path
 
@@ -25,6 +24,20 @@ UPLOAD_DIR.mkdir(exist_ok=True)
 CHUNK_SIZE = 2 * 1024 * 1024
 
 
+def build_upload_key(filename: str, file_size: int) -> str:
+    raw = f"{filename}__{file_size}"
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+def get_chunk_dir(filename: str, file_size: int) -> Path:
+    return CHUNK_DIR / build_upload_key(filename, file_size)
+
+
+def merged_file_path(filename: str, file_size: int) -> Path:
+    suffix = Path(filename).suffix
+    return UPLOAD_DIR / f"{build_upload_key(filename, file_size)}{suffix}"
+
+
 @app.get("/api/health")
 async def health_check():
     return {"status": "ok"}
@@ -32,17 +45,16 @@ async def health_check():
 
 @app.post("/api/upload/chunk")
 async def upload_chunk(
-    file_id: str = Form(...),
+    filename: str = Form(...),
+    file_size: int = Form(...),
     chunk_index: int = Form(...),
     total_chunks: int = Form(...),
-    filename: str = Form(...),
     file: UploadFile = File(...),
 ):
-    file_dir = CHUNK_DIR / file_id
+    file_dir = get_chunk_dir(filename, file_size)
     file_dir.mkdir(parents=True, exist_ok=True)
 
-    chunk_filename = f"chunk_{chunk_index}"
-    chunk_path = file_dir / chunk_filename
+    chunk_path = file_dir / f"chunk_{chunk_index}"
 
     async with aiofiles.open(chunk_path, "wb") as out_file:
         while content := await file.read(1024 * 1024):
@@ -50,17 +62,25 @@ async def upload_chunk(
 
     return {
         "status": "success",
-        "file_id": file_id,
+        "upload_key": build_upload_key(filename, file_size),
         "chunk_index": chunk_index,
         "total_chunks": total_chunks,
     }
 
 
-@app.get("/api/upload/status/{file_id}")
-async def get_upload_status(file_id: str):
-    file_dir = CHUNK_DIR / file_id
+@app.get("/api/upload/status")
+async def get_upload_status(filename: str = Query(...), file_size: int = Query(...)):
+    upload_key = build_upload_key(filename, file_size)
+    file_dir = get_chunk_dir(filename, file_size)
+
     if not file_dir.exists():
-        return {"file_id": file_id, "uploaded_chunks": [], "merged": False}
+        return {
+            "filename": filename,
+            "file_size": file_size,
+            "upload_key": upload_key,
+            "uploaded_chunks": [],
+            "merged": False,
+        }
 
     uploaded = []
     for entry in file_dir.iterdir():
@@ -72,30 +92,29 @@ async def get_upload_status(file_id: str):
                 pass
 
     uploaded.sort()
-    merged_file = UPLOAD_DIR / f"{file_id}"
-    merged = merged_file.exists()
 
     return {
-        "file_id": file_id,
+        "filename": filename,
+        "file_size": file_size,
+        "upload_key": upload_key,
         "uploaded_chunks": uploaded,
-        "merged": merged,
+        "merged": merged_file_path(filename, file_size).exists(),
     }
 
 
 @app.post("/api/upload/merge")
 async def merge_chunks(
-    file_id: str = Form(...),
     filename: str = Form(...),
+    file_size: int = Form(...),
     total_chunks: int = Form(...),
 ):
-    file_dir = CHUNK_DIR / file_id
+    file_dir = get_chunk_dir(filename, file_size)
     if not file_dir.exists():
-        raise HTTPException(status_code=404, detail="No chunks found for this file_id")
+        raise HTTPException(status_code=404, detail="No chunks found for this file")
 
     missing = []
     for i in range(total_chunks):
-        chunk_path = file_dir / f"chunk_{i}"
-        if not chunk_path.exists():
+        if not (file_dir / f"chunk_{i}").exists():
             missing.append(i)
 
     if missing:
@@ -104,8 +123,7 @@ async def merge_chunks(
             detail=f"Missing chunks: {missing}",
         )
 
-    suffix = Path(filename).suffix
-    output_path = UPLOAD_DIR / f"{file_id}{suffix}"
+    output_path = merged_file_path(filename, file_size)
 
     async with aiofiles.open(output_path, "wb") as out_file:
         for i in range(total_chunks):
@@ -121,8 +139,8 @@ async def merge_chunks(
 
     return {
         "status": "success",
-        "file_id": file_id,
         "filename": filename,
+        "upload_key": build_upload_key(filename, file_size),
         "saved_path": str(output_path),
     }
 

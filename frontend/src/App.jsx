@@ -10,19 +10,9 @@ function formatSize(bytes) {
   return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB'
 }
 
-function generateFileId(file) {
-  const str = file.name + file.size + file.lastModified
-  let hash = 0
-  for (let i = 0; i < str.length; i++) {
-    hash = (hash << 5) - hash + str.charCodeAt(i)
-    hash = hash & hash
-  }
-  return Math.abs(hash).toString(16) + Date.now().toString(16)
-}
-
 function App() {
   const [file, setFile] = useState(null)
-  const [fileId, setFileId] = useState(null)
+  const [uploadKey, setUploadKey] = useState(null)
   const [totalChunks, setTotalChunks] = useState(0)
   const [chunkStatus, setChunkStatus] = useState([])
   const [uploading, setUploading] = useState(false)
@@ -52,13 +42,11 @@ function App() {
     setProgress(0)
     setMessage(null)
     setLogs([])
-
-    const id = generateFileId(selectedFile)
-    setFileId(id)
+    setUploadKey(null)
     addLog(
       `文件已选择: ${selectedFile.name} (${formatSize(
         selectedFile.size
-      )}), 共 ${chunks} 个分片, file_id=${id}`,
+      )}), 共 ${chunks} 个分片`,
       'info'
     )
   }
@@ -79,11 +67,21 @@ function App() {
     return file.slice(start, end)
   }
 
-  const checkUploadedChunks = async (id) => {
+  const checkUploadedChunks = async (selectedFile) => {
     try {
-      const res = await fetch(`/api/upload/status/${id}`)
+      const params = new URLSearchParams({
+        filename: selectedFile.name,
+        file_size: String(selectedFile.size),
+      })
+      const res = await fetch(`/api/upload/status?${params.toString()}`)
       const data = await res.json()
-      addLog(`查询上传状态: 已上传 ${data.uploaded_chunks?.length || 0} 个分片`, 'info')
+      if (data.upload_key) setUploadKey(data.upload_key)
+      addLog(
+        `查询上传状态: 已上传 ${data.uploaded_chunks?.length || 0} 个分片, 目录=${
+          data.upload_key
+        }`,
+        'info'
+      )
       return data.uploaded_chunks || []
     } catch (err) {
       addLog(`查询上传状态失败: ${err.message}`, 'error')
@@ -91,12 +89,12 @@ function App() {
     }
   }
 
-  const uploadChunk = async (id, index, blob, filename, total) => {
+  const uploadChunk = async (selectedFile, index, blob, total) => {
     const formData = new FormData()
-    formData.append('file_id', id)
+    formData.append('filename', selectedFile.name)
+    formData.append('file_size', String(selectedFile.size))
     formData.append('chunk_index', index)
     formData.append('total_chunks', total)
-    formData.append('filename', filename)
     formData.append('file', blob, `chunk_${index}`)
 
     const res = await fetch('/api/upload/chunk', {
@@ -110,10 +108,10 @@ function App() {
     return await res.json()
   }
 
-  const mergeChunks = async (id, filename, total) => {
+  const mergeChunks = async (selectedFile, total) => {
     const formData = new FormData()
-    formData.append('file_id', id)
-    formData.append('filename', filename)
+    formData.append('filename', selectedFile.name)
+    formData.append('file_size', String(selectedFile.size))
     formData.append('total_chunks', total)
 
     const res = await fetch('/api/upload/merge', {
@@ -129,7 +127,7 @@ function App() {
   }
 
   const startUpload = async () => {
-    if (!file || !fileId) return
+    if (!file) return
 
     setUploading(true)
     abortRef.current = false
@@ -137,7 +135,8 @@ function App() {
     showMessage('正在上传...', 'info')
 
     try {
-      const uploaded = await checkUploadedChunks(fileId)
+      const uploaded = await checkUploadedChunks(file)
+      const uploadedSet = new Set(uploaded)
       const newStatus = [...chunkStatus]
       uploaded.forEach((idx) => {
         if (idx < newStatus.length) newStatus[idx] = 'done'
@@ -153,7 +152,7 @@ function App() {
           return
         }
 
-        if (uploaded.includes(i)) {
+        if (uploadedSet.has(i)) {
           addLog(`分片 ${i} 已存在，跳过 (断点续传)`, 'info')
           continue
         }
@@ -168,7 +167,7 @@ function App() {
         addLog(`上传分片 ${i}/${totalChunks - 1} (${formatSize(blob.size)})`, 'info')
 
         try {
-          await uploadChunk(fileId, i, blob, file.name, totalChunks)
+          await uploadChunk(file, i, blob, totalChunks)
           doneCount++
           setChunkStatus((prev) => {
             const next = [...prev]
@@ -193,7 +192,7 @@ function App() {
       addLog('所有分片上传完成，开始合并...', 'info')
       showMessage('正在合并文件...', 'info')
 
-      const mergeResult = await mergeChunks(fileId, file.name, totalChunks)
+      const mergeResult = await mergeChunks(file, totalChunks)
       addLog(`文件合并成功: ${mergeResult.saved_path}`, 'success')
       setProgress(100)
       showMessage('文件上传并合并成功！', 'success')
@@ -211,7 +210,7 @@ function App() {
 
   const resetAll = () => {
     setFile(null)
-    setFileId(null)
+    setUploadKey(null)
     setTotalChunks(0)
     setChunkStatus([])
     setUploading(false)
@@ -268,8 +267,8 @@ function App() {
               </span>
             </div>
             <div className="file-info-row">
-              <span>File ID</span>
-              <span style={{ fontSize: 12 }}>{fileId}</span>
+              <span>Upload Key</span>
+              <span style={{ fontSize: 12 }}>{uploadKey || '待生成'}</span>
             </div>
           </div>
 
